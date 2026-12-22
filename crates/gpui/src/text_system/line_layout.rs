@@ -1001,6 +1001,51 @@ impl<'a> PlacedLine<'a> {
 
 /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
 /// the rest. The two never share a key, so only the smaller map's entries are moved.
+pub(super) const MAX_LINE_LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LineLayoutCacheStats {
+    pub retained_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+fn cache_entry_bytes(key: &Arc<CacheKey>, value_bytes: usize) -> usize {
+    key.estimated_bytes().saturating_add(value_bytes)
+}
+
+fn line_layout_bytes(layout: &LineLayout) -> usize {
+    let run_bytes: usize = layout
+        .runs
+        .iter()
+        .map(|run| {
+            std::mem::size_of::<ShapedRun>()
+                + run.glyphs.len().saturating_mul(std::mem::size_of::<ShapedGlyph>())
+        })
+        .sum();
+    std::mem::size_of::<LineLayout>().saturating_add(run_bytes)
+}
+
+fn cached_line_bytes(line: &CachedLine) -> usize {
+    let plan_bytes = line
+        .plan
+        .get()
+        .map_or(0, |plan| plan.len().saturating_mul(std::mem::size_of::<Break>()));
+    std::mem::size_of::<CachedLine>()
+        .saturating_add(line_layout_bytes(&line.layout))
+        .saturating_add(plan_bytes)
+}
+
+fn wrapped_line_bytes(layout: &WrappedLineLayout) -> usize {
+    std::mem::size_of::<WrappedLineLayout>().saturating_add(
+        layout
+            .wrap_boundaries
+            .len()
+            .saturating_mul(std::mem::size_of::<WrapBoundary>()),
+    )
+}
+
 fn keep_held_layouts<V>(
     cache: &mut FxHashMap<Arc<CacheKey>, V>,
     unused: &mut FxHashMap<Arc<CacheKey>, V>,
@@ -1030,10 +1075,84 @@ struct WrapScratch {
     break_indices: Vec<usize>,
 }
 
-#[derive(Default)]
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    max_bytes: usize,
+    stats: LineLayoutCacheStats,
+}
+
+impl Default for LineLayoutCacheState {
+    fn default() -> Self {
+        Self {
+            previous_frame: FrameCache::default(),
+            current_frame: FrameCache::default(),
+            max_bytes: MAX_LINE_LAYOUT_CACHE_BYTES,
+            stats: LineLayoutCacheStats::default(),
+        }
+    }
+}
+
+impl LineLayoutCacheState {
+    fn recompute_retained_bytes(&mut self) {
+        self.stats.retained_bytes = self
+            .previous_frame
+            .bytes
+            .saturating_add(self.current_frame.bytes);
+    }
+
+    fn evict_to_budget(&mut self) {
+        self.recompute_retained_bytes();
+        if self.stats.retained_bytes <= self.max_bytes {
+            return;
+        }
+        let mut evicted = 0u64;
+        let to_free = self.stats.retained_bytes - self.max_bytes;
+        let mut freed = 0usize;
+
+        if freed < to_free {
+            let mut keys_to_remove = Vec::new();
+            for (key, layout) in &self.previous_frame.wrapped_lines {
+                if Arc::strong_count(layout) == 1 {
+                    keys_to_remove.push(key.clone());
+                    freed = freed.saturating_add(cache_entry_bytes(key, wrapped_line_bytes(layout)));
+                    if freed >= to_free {
+                        break;
+                    }
+                }
+            }
+            for key in keys_to_remove {
+                if let Some((k, v)) = self.previous_frame.wrapped_lines.remove_entry(&key) {
+                    let entry = cache_entry_bytes(&k, wrapped_line_bytes(&v));
+                    self.previous_frame.bytes = self.previous_frame.bytes.saturating_sub(entry);
+                    evicted += 1;
+                }
+            }
+        }
+
+        if freed < to_free {
+            let mut keys_to_remove = Vec::new();
+            for (key, line) in &self.previous_frame.lines {
+                if Arc::strong_count(&line.layout) == 1 {
+                    keys_to_remove.push(key.clone());
+                    freed = freed.saturating_add(cache_entry_bytes(key, cached_line_bytes(line)));
+                    if freed >= to_free {
+                        break;
+                    }
+                }
+            }
+            for key in keys_to_remove {
+                if let Some((k, v)) = self.previous_frame.lines.remove_entry(&key) {
+                    let entry = cache_entry_bytes(&k, cached_line_bytes(&v));
+                    self.previous_frame.bytes = self.previous_frame.bytes.saturating_sub(entry);
+                    evicted += 1;
+                }
+            }
+        }
+
+        self.stats.evictions = self.stats.evictions.saturating_add(evicted);
+        self.recompute_retained_bytes();
+    }
 }
 
 /// Width-independent break opportunity before each glyph in paint order.
@@ -1083,6 +1202,61 @@ struct FrameCache {
     /// doesn't include the first request for a layout.
     used_lines: Vec<Arc<CacheKey>>,
     used_wrapped_lines: Vec<Arc<CacheKey>>,
+    bytes: usize,
+}
+
+impl FrameCache {
+    fn insert_line(&mut self, key: Arc<CacheKey>, line: CachedLine) {
+        let added = cache_entry_bytes(&key, cached_line_bytes(&line));
+        if let Some(old) = self.lines.insert(key.clone(), line) {
+            let removed = cache_entry_bytes(&key, cached_line_bytes(&old));
+            self.bytes = self.bytes.saturating_sub(removed);
+        }
+        self.bytes = self.bytes.saturating_add(added);
+    }
+
+    fn remove_line_entry(
+        &mut self,
+        key: &(dyn AsCacheKeyRef + '_),
+    ) -> Option<(Arc<CacheKey>, CachedLine)> {
+        let (k, v) = self.lines.remove_entry(key)?;
+        let removed = cache_entry_bytes(&k, cached_line_bytes(&v));
+        self.bytes = self.bytes.saturating_sub(removed);
+        Some((k, v))
+    }
+
+    fn insert_wrapped(&mut self, key: Arc<CacheKey>, layout: Arc<WrappedLineLayout>) {
+        let added = cache_entry_bytes(&key, wrapped_line_bytes(&layout));
+        if let Some(old) = self.wrapped_lines.insert(key.clone(), layout) {
+            let removed = cache_entry_bytes(&key, wrapped_line_bytes(&old));
+            self.bytes = self.bytes.saturating_sub(removed);
+        }
+        self.bytes = self.bytes.saturating_add(added);
+    }
+
+    fn remove_wrapped_entry(
+        &mut self,
+        key: &(dyn AsCacheKeyRef + '_),
+    ) -> Option<(Arc<CacheKey>, Arc<WrappedLineLayout>)> {
+        let (k, v) = self.wrapped_lines.remove_entry(key)?;
+        let removed = cache_entry_bytes(&k, wrapped_line_bytes(&v));
+        self.bytes = self.bytes.saturating_sub(removed);
+        Some((k, v))
+    }
+
+    fn recompute_bytes(&mut self) {
+        let lines_bytes: usize = self
+            .lines
+            .iter()
+            .map(|(k, v)| cache_entry_bytes(k, cached_line_bytes(v)))
+            .sum();
+        let wrapped_bytes: usize = self
+            .wrapped_lines
+            .iter()
+            .map(|(k, v)| cache_entry_bytes(k, wrapped_line_bytes(v)))
+            .sum();
+        self.bytes = lines_bytes.saturating_add(wrapped_bytes);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1129,11 +1303,14 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
             if let Some((key, line)) = previous_frame.lines.remove_entry(key) {
-                current_frame.lines.insert(key, line);
+                let removed = cache_entry_bytes(&key, cached_line_bytes(&line));
+                previous_frame.bytes = previous_frame.bytes.saturating_sub(removed);
+                current_frame.insert_line(key, line);
             }
             current_frame.used_lines.push(key.clone());
         }
@@ -1142,7 +1319,9 @@ impl LineLayoutCache {
             [range.start.wrapped_lines_index..range.end.wrapped_lines_index]
         {
             if let Some((key, line)) = previous_frame.wrapped_lines.remove_entry(key) {
-                current_frame.wrapped_lines.insert(key, line);
+                let removed = cache_entry_bytes(&key, wrapped_line_bytes(&line));
+                previous_frame.bytes = previous_frame.bytes.saturating_sub(removed);
+                current_frame.insert_wrapped(key, line);
             }
             current_frame.used_wrapped_lines.push(key.clone());
         }
@@ -1163,10 +1342,12 @@ impl LineLayoutCache {
 
     pub(super) fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
+        let mut state = self.state.borrow_mut();
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
-        } = &mut *self.state.borrow_mut();
+            ..
+        } = &mut *state;
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
         // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
@@ -1182,6 +1363,21 @@ impl LineLayoutCache {
         );
         current_frame.used_lines.clear();
         current_frame.used_wrapped_lines.clear();
+        previous_frame.recompute_bytes();
+        current_frame.bytes = 0;
+        state.evict_to_budget();
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> LineLayoutCacheStats {
+        let mut state = self.state.borrow_mut();
+        state.recompute_retained_bytes();
+        state.stats
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_bytes(&self, max_bytes: usize) {
+        self.state.borrow_mut().max_bytes = max_bytes;
     }
 
     #[cfg(test)]
@@ -1215,18 +1411,21 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            stats,
+            ..
         } = &mut *state;
         if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
+            stats.hits = stats.hits.saturating_add(1);
             current_frame.used_wrapped_lines.push(key.clone());
             return layout.clone();
         }
-        if let Some((key, layout)) = previous_frame.wrapped_lines.remove_entry(key) {
-            current_frame
-                .wrapped_lines
-                .insert(key.clone(), layout.clone());
+        if let Some((key, layout)) = previous_frame.remove_wrapped_entry(key) {
+            stats.hits = stats.hits.saturating_add(1);
+            current_frame.insert_wrapped(key.clone(), layout.clone());
             current_frame.used_wrapped_lines.push(key);
             layout
         } else {
+            stats.misses = stats.misses.saturating_add(1);
             let text = SharedString::from(text);
             let layout = self.with_line::<&SharedString, _>(
                 &mut state,
@@ -1256,9 +1455,9 @@ impl LineLayoutCache {
 
             state
                 .current_frame
-                .wrapped_lines
-                .insert(key.clone(), layout.clone());
+                .insert_wrapped(key.clone(), layout.clone());
             state.current_frame.used_wrapped_lines.push(key);
+            state.recompute_retained_bytes();
 
             layout
         }
@@ -1311,12 +1510,19 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            stats,
+            ..
         } = state;
         if let Some((key, layout)) = current_frame.lines.get_key_value(key) {
+            stats.hits = stats.hits.saturating_add(1);
             current_frame.used_lines.push(key.clone());
             return f(layout);
         }
-        let (key, line) = previous_frame.lines.remove_entry(key).unwrap_or_else(|| {
+        let (key, line) = if let Some(entry) = previous_frame.remove_line_entry(key) {
+            stats.hits = stats.hits.saturating_add(1);
+            entry
+        } else {
+            stats.misses = stats.misses.saturating_add(1);
             let text = SharedString::from(text);
             let mut layout = self
                 .platform_text_system
@@ -1341,10 +1547,11 @@ impl LineLayoutCache {
                     plan: Default::default(),
                 },
             )
-        });
+        };
         let result = f(&line);
-        current_frame.lines.insert(key.clone(), line);
+        current_frame.insert_line(key.clone(), line);
         current_frame.used_lines.push(key);
+        state.recompute_retained_bytes();
         result
     }
 
@@ -1359,7 +1566,14 @@ impl LineLayoutCache {
             return font_generation;
         }
 
-        *state = LineLayoutCacheState::default();
+        let max_bytes = state.max_bytes;
+        let mut stats = state.stats;
+        stats.retained_bytes = 0;
+        *state = LineLayoutCacheState {
+            max_bytes,
+            stats,
+            ..LineLayoutCacheState::default()
+        };
         self.cached_font_generation
             .store(font_generation, Ordering::Release);
         font_generation
@@ -1439,6 +1653,14 @@ impl Eq for dyn AsCacheKeyRef + '_ {}
 impl Hash for dyn AsCacheKeyRef + '_ {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_cache_key_ref().hash(state)
+    }
+}
+
+impl CacheKey {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<CacheKey>()
+            .saturating_add(self.text.len())
+            .saturating_add(self.runs.len().saturating_mul(std::mem::size_of::<FontRun>()))
     }
 }
 
@@ -2454,5 +2676,87 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_cache_hits_misses_and_cross_width_reuse() {
+        let text = "Hello مرحبا 春眠 👨‍👩‍👧‍👦";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(1),
+        }];
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+
+        let w1 = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(80.)), None);
+        let after_first = cache.stats();
+        assert_eq!(after_first.hits, 0);
+        assert_eq!(after_first.misses, 2); // wrapped + unwrapped
+        assert!(after_first.retained_bytes > 0);
+
+        let w2 = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(160.)), None);
+        let after_second = cache.stats();
+        assert!(Arc::ptr_eq(&w1.unwrapped_layout, &w2.unwrapped_layout));
+        assert_eq!(after_second.hits, 1); // unwrapped reused across widths
+        assert_eq!(after_second.misses, 3); // only wrapped missed
+
+        let _ = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(80.)), None);
+        let after_third = cache.stats();
+        assert_eq!(after_third.hits, 2);
+        assert_eq!(after_third.misses, 3);
+    }
+
+    #[test]
+    fn test_cache_byte_budget_evicts_unheld_and_preserves_held() {
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+        let held_text = "pinned line kept across frames";
+        let held_runs = [FontRun {
+            len: held_text.len(),
+            font_id: FontId(1),
+        }];
+        let held = cache.layout_wrapped_line(held_text, px(14.), &held_runs, Some(px(120.)), None);
+
+        for i in 0..40 {
+            let text = format!("ephemeral mixed line {i} مرحبا 春眠");
+            let runs = [FontRun {
+                len: text.len(),
+                font_id: FontId(1),
+            }];
+            let _ = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(120.)), None);
+        }
+
+        let before = cache.stats();
+        assert!(before.retained_bytes > 2048);
+
+        cache.set_max_bytes(2048);
+        cache.finish_frame();
+
+        let after = cache.stats();
+        assert!(after.evictions > 0);
+        assert!(after.retained_bytes <= 2048 || after.retained_bytes < before.retained_bytes);
+        assert_eq!(held.unwrapped_layout.len, held_text.len());
+    }
+
+    #[test]
+    fn test_cache_font_generation_clears_retained_bytes() {
+        let generation = Arc::new(AtomicUsize::new(1));
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), generation.clone());
+        let text = "font generation check";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(1),
+        }];
+        let _ = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(100.)), None);
+        assert!(cache.stats().retained_bytes > 0);
+
+        generation.store(2, Ordering::Release);
+        let next_text = "next";
+        let next_runs = [FontRun {
+            len: next_text.len(),
+            font_id: FontId(1),
+        }];
+        let _ = cache.layout_line(next_text, px(14.), &next_runs, None);
+        assert!(cache.stats().retained_bytes > 0);
+        assert_eq!(cache.state.borrow().previous_frame.lines.len(), 0);
+        assert_eq!(cache.state.borrow().previous_frame.wrapped_lines.len(), 0);
     }
 }
